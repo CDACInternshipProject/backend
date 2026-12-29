@@ -1,4 +1,5 @@
 <<<<<<< HEAD
+<<<<<<< HEAD
 const express = require('express')
 require('dotenv').config()
 
@@ -31,10 +32,13 @@ app.listen(process.env.PORT, () => {
 })
 =======
 
+=======
+>>>>>>> be071dd (course and modules management)
 const express = require('express')
 const dotenv = require('dotenv')
 dotenv.config()
 
+<<<<<<< HEAD
 //const usersRouter = require('./routes/users')
 //const courseRouter = require('./routes/course')
 //const moduleRouter = require('./routes/module')
@@ -55,3 +59,17 @@ app.listen(process.env.PORT, '0.0.0.0', (err) => {
     console.log(`Server started at port ${process.env.PORT}`)
 })
 >>>>>>> da5603af132adf9e71c45681726dff4674a886a4
+=======
+const coursesRouter = require('./routes/course_management')
+const modulesRouter = require('./routes/module_management')
+
+const app = express()
+app.use(express.json())
+
+app.use("/courses",coursesRouter)
+app.use("/modules",modulesRouter)
+
+app.listen(process.env.PORT,() =>{
+    console.log(`server started at port ${process.env.PORT}`)
+})
+>>>>>>> be071dd (course and modules management)
