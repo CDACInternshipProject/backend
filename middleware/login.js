@@ -21,7 +21,9 @@ router.post('/signin', async (req, res) => {
         }
 
         const user = rows[0]
-
+        if (user.status !== 'active') {
+            return res.json(error("Your account is inactive. Login denied."))
+        }
         const isMatched = await bcrypt.compare(
             password,
             user.password
