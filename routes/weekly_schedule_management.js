@@ -1,430 +1,659 @@
 
-const express = require('express')
-const db = require('../util/db')
-const { success, error } = require('../util/API-response')
+const express = require('express');
+const db = require('../util/db');
+const { authenticate, authorize } = require('../middleware/auth');
+const { success, error } = require('../util/API-response');
 
-const router = express.Router()
+const router = express.Router();
 
-// Helper function to generate daily sessions
-async function generateSessions(connection, weeklyScheduleId, data) {
+router.use(authenticate);
 
-    const start = new Date(data.startDate + 'T00:00:00Z')
-    const end = new Date(data.endDate + 'T00:00:00Z')
+// All weekly schedule routes are Admin only
+const adminOnly = authorize('admin');
 
-    const workingDays = data.workingDays.map(day => day.toLowerCase())
+const getUserId = (req) => req.user.id;
 
-    let sessionCount = 0
-    let assignmentCount = 0
+// Convert date into YYYY-MM-DD
+const formatDate = (date) => {
+    return date.toISOString().split('T')[0];
+};
 
-    for (let date = new Date(start); date <= end; date.setUTCDate(date.getUTCDate() + 1)) {
+// Generate dates between startDate and endDate
+const generateDates = (startDate, endDate, workingDays) => {
+    const dates = [];
 
-        const day = ['sunday', 'monday', 'tuesday', 'wednesday',
-            'thursday', 'friday', 'saturday'][date.getUTCDay()]
+    const start = new Date(`${startDate}T00:00:00Z`);
+    const end = new Date(`${endDate}T00:00:00Z`);
+
+    while (start <= end) {
+        const day = start.toLocaleDateString('en-US', {
+            weekday: 'long',
+            timeZone: 'UTC'
+        }).toLowerCase();
 
         if (workingDays.includes(day)) {
+            dates.push(formatDate(start));
+        }
 
-            const scheduleDate = date.toISOString().split('T')[0]
+        start.setUTCDate(start.getUTCDate() + 1);
+    }
 
-            for (const session of data.sessions) {
+    return dates;
+};
 
-                const staffIds = session.staffIds
+// Validate weekly schedule request
+const validateWeeklySchedule = (body) => {
+    const {
+        courseId,
+        moduleId,
+        startDate,
+        endDate,
+        workingDays,
+        sessions
+    } = body;
 
-                if (!staffIds || staffIds.length === 0) {
-                    throw new Error('At least one staff member is required')
-                }
+    if (!courseId || !moduleId || !startDate ||
+        !endDate || !Array.isArray(workingDays) ||
+        !Array.isArray(sessions) ||
+        workingDays.length === 0 || sessions.length === 0) {
+        return 'All weekly schedule fields are required';
+    }
 
-                let sessionType = session.sessionType.toLowerCase()
+    const start = new Date(`${startDate}T00:00:00Z`);
+    const end = new Date(`${endDate}T00:00:00Z`);
 
-                if (sessionType === 'theory')
-                    sessionType = 'Lecture'
-                else if (sessionType === 'lab')
-                    sessionType = 'Practical'
+    if (isNaN(start.getTime()) || isNaN(end.getTime())) {
+        return 'Invalid start date or end date';
+    }
 
-                if (!['Lecture', 'Practical'].includes(sessionType)) {
-                    throw new Error('Invalid session type')
-                }
+    if (end < start) {
+        return 'End date cannot be before start date';
+    }
 
-                const sql = `INSERT INTO schedules
-                (course_id, module_id, staff_id, schedule_date,
-                start_time, end_time, session_type, topic,
-                status, created_by, weekly_schedule_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)`
+    const difference = (end - start) / (1000 * 60 * 60 * 24);
 
-                const [result] = await connection.execute(sql, [
-                    data.courseId,
-                    data.moduleId,
+    if (difference > 6) {
+        return 'Weekly schedule cannot cover more than seven consecutive days';
+    }
+
+    const allowedDays = [
+        'monday', 'tuesday', 'wednesday',
+        'thursday', 'friday', 'saturday', 'sunday'
+    ];
+
+    const normalizedDays = workingDays.map(day =>
+        String(day).toLowerCase()
+    );
+
+    if (normalizedDays.some(day => !allowedDays.includes(day))) {
+        return 'Invalid working day provided';
+    }
+
+    if (new Set(normalizedDays).size !== normalizedDays.length) {
+        return 'Duplicate working days are not allowed';
+    }
+
+    for (const session of sessions) {
+        const {
+            staffIds,
+            startTime,
+            endTime,
+            sessionType,
+            topic
+        } = session;
+
+        if (!Array.isArray(staffIds) || staffIds.length === 0 ||
+            !startTime || !endTime || !sessionType || !topic) {
+            return 'Every session must have staffIds, startTime, endTime, sessionType and topic';
+        }
+
+        if (new Set(staffIds).size !== staffIds.length ||
+            staffIds.some(id => !Number.isInteger(Number(id)) || Number(id) <= 0)) {
+            return 'Invalid or duplicate staff ID in session';
+        }
+
+        if (endTime <= startTime) {
+            return 'Session end time must be after start time';
+        }
+
+        const type = String(sessionType).toLowerCase();
+
+        if (!['theory', 'lab', 'lecture', 'practical'].includes(type)) {
+            return 'Session type must be theory or lab';
+        }
+    }
+
+    return null;
+};
+
+// Convert request session type to MySQL ENUM
+const getSessionType = (type) => {
+    const value = String(type).toLowerCase();
+
+    if (value === 'theory' || value === 'lecture') {
+        return 'Lecture';
+    }
+
+    return 'Practical';
+};
+
+// Create daily sessions and staff assignments
+const generateSessions = async (
+    connection,
+    weeklyScheduleId,
+    courseId,
+    moduleId,
+    createdBy,
+    dates,
+    sessions
+) => {
+    let sessionCount = 0;
+    let assignmentCount = 0;
+
+    for (const date of dates) {
+        for (const session of sessions) {
+
+            const staffIds = session.staffIds.map(Number);
+
+            // schedules table requires one staff_id.
+            // Store the first assigned staff member here.
+            const [scheduleResult] = await connection.execute(
+                `INSERT INTO schedules (
+                    course_id,
+                    module_id,
+                    staff_id,
+                    schedule_date,
+                    start_time,
+                    end_time,
+                    session_type,
+                    topic,
+                    status,
+                    created_by,
+                    weekly_schedule_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)`,
+                [
+                    courseId,
+                    moduleId,
                     staffIds[0],
-                    scheduleDate,
+                    date,
                     session.startTime,
                     session.endTime,
-                    sessionType,
+                    getSessionType(session.sessionType),
                     session.topic,
-                    data.createdBy,
+                    createdBy,
                     weeklyScheduleId
-                ])
+                ]
+            );
 
-                const scheduleId = result.insertId
-                sessionCount++
+            const scheduleId = scheduleResult.insertId;
+            sessionCount++;
 
-                // Assign all staff members to this session
-                for (const staffId of staffIds) {
+            // Insert all assigned staff members
+            for (const staffId of staffIds) {
+                await connection.execute(
+                    `INSERT INTO schedule_assignments
+                    (schedule_id, staff_id)
+                    VALUES (?, ?)`,
+                    [scheduleId, staffId]
+                );
 
-                    const assignSql = `INSERT INTO schedule_assignments
-                    (schedule_id, staff_id) VALUES (?, ?)`
-
-                    await connection.execute(assignSql, [
-                        scheduleId, staffId
-                    ])
-
-                    assignmentCount++
-                }
+                assignmentCount++;
             }
         }
     }
 
-    return { sessionCount, assignmentCount }
-}
+    return { sessionCount, assignmentCount };
+};
 
 
-// 1. POST - CREATE WEEKLY SCHEDULE
+// --------------------------------------------------
+// 1. POST /schedule/weekly/add
+// Create weekly schedule
+// --------------------------------------------------
 
-router.post('/add', async (req, res) => {
-
-    const connection = await db.getConnection()
+router.post('/add', adminOnly, async (req, res) => {
+    const connection = await db.getConnection();
 
     try {
+        const validationError = validateWeeklySchedule(req.body);
+
+        if (validationError) {
+            return res.status(400).json(error(validationError));
+        }
 
         const {
-            courseId, moduleId, startDate, endDate,
-            workingDays, sessions
-        } = req.body
-
-        if (!courseId || !moduleId || !startDate || !endDate ||
-            !Array.isArray(workingDays) || !workingDays.length ||
-            !Array.isArray(sessions) || !sessions.length) {
-            return res.json(error('Please provide all required fields'))
-        }
-
-        const start = new Date(startDate + 'T00:00:00Z')
-        const end = new Date(endDate + 'T00:00:00Z')
-
-        const days = (end - start) / (1000 * 60 * 60 * 24)
-
-        if (isNaN(start.getTime()) || isNaN(end.getTime()) ||
-            days < 0 || days > 6) {
-            return res.json(error('Date range must be between 1 and 7 days'))
-        }
-
-        const validDays = [
-            'monday', 'tuesday', 'wednesday',
-            'thursday', 'friday', 'saturday', 'sunday'
-        ]
-
-        if (workingDays.some(day => !validDays.includes(day.toLowerCase()))) {
-            return res.json(error('Invalid working day'))
-        }
-
-        for (const session of sessions) {
-            if (!Array.isArray(session.staffIds) ||
-                session.staffIds.length === 0 ||
-                !session.startTime || !session.endTime ||
-                !session.sessionType || !session.topic) {
-                return res.json(error('Invalid session details'))
-            }
-        }
-
-        await connection.beginTransaction()
-
-        const sql = `INSERT INTO weekly_schedules
-        (course_id, module_id, start_date, end_date,
-        working_days, created_by)
-        VALUES (?, ?, ?, ?, ?, ?)`
-
-        const [result] = await connection.execute(sql, [
             courseId,
             moduleId,
             startDate,
             endDate,
-            JSON.stringify(workingDays),
-            req.body.createdBy || 1
-        ])
+            workingDays,
+            sessions
+        } = req.body;
 
-        const weeklyScheduleId = result.insertId
+        const createdBy = getUserId(req);
 
-        const counts = await generateSessions(
-            connection, weeklyScheduleId, req.body
-        )
+        const normalizedDays = workingDays.map(day =>
+            String(day).toLowerCase()
+        );
 
-        await connection.commit()
+        const dates = generateDates(
+            startDate,
+            endDate,
+            normalizedDays
+        );
 
-        res.json(success({
-            weeklyScheduleId,
-            generatedSessions: counts.sessionCount,
-            staffAssignments: counts.assignmentCount,
-            message: 'Weekly schedule created successfully'
-        }))
-
-    } catch (err) {
-        await connection.rollback()
-        console.log('Error:', err)
-        res.json(error(err.message))
-    } finally {
-        connection.release()
-    }
-})
-
-
-// 2. GET ALL WEEKLY SCHEDULES
-
-router.get('/all', async (req, res) => {
-
-    const sql = `SELECT
-        ws.*,
-        c.course_name,
-        m.module_name,
-        COUNT(DISTINCT s.schedule_id) AS total_sessions,
-        COUNT(sa.assignment_id) AS total_assignments
-        FROM weekly_schedules ws
-        JOIN courses c ON ws.course_id = c.course_id
-        JOIN modules m ON ws.module_id = m.module_id
-        LEFT JOIN schedules s
-            ON ws.weekly_schedule_id = s.weekly_schedule_id
-        LEFT JOIN schedule_assignments sa
-            ON s.schedule_id = sa.schedule_id
-        GROUP BY ws.weekly_schedule_id`
-
-    const [rows] = await db.execute(sql)
-
-    res.json(success(rows))
-})
-
-
-// 3. GET WEEKLY SCHEDULE BY ID
-
-router.get('/:weeklyScheduleId', async (req, res) => {
-
-    const id = req.params.weeklyScheduleId
-
-    const sql = `SELECT * FROM weekly_schedules
-    WHERE weekly_schedule_id = ?`
-
-    const [rows] = await db.execute(sql, [id])
-
-    if (!rows[0])
-        return res.json(error('Weekly schedule not found'))
-
-    const sessionSql = `SELECT * FROM schedules
-    WHERE weekly_schedule_id = ?`
-
-    const [sessions] = await db.execute(sessionSql, [id])
-
-    const assignmentSql = `SELECT
-        sa.assignment_id,
-        sa.schedule_id,
-        sa.staff_id,
-        u.name AS staff_name
-        FROM schedule_assignments sa
-        JOIN users u ON sa.staff_id = u.user_id
-        JOIN schedules s ON sa.schedule_id = s.schedule_id
-        WHERE s.weekly_schedule_id = ?`
-
-    const [assignments] = await db.execute(assignmentSql, [id])
-
-    res.json(success({
-        weeklySchedule: rows[0],
-        sessions,
-        assignments
-    }))
-})
-
-
-// 4. PUT - UPDATE WEEKLY SCHEDULE
-
-router.put('/:weeklyScheduleId', async (req, res) => {
-
-    const connection = await db.getConnection()
-
-    try {
-
-        const id = req.params.weeklyScheduleId
-
-        await connection.beginTransaction()
-
-        const [weekly] = await connection.execute(
-            'SELECT * FROM weekly_schedules WHERE weekly_schedule_id = ?',
-            [id]
-        )
-
-        if (!weekly[0]) {
-            await connection.rollback()
-            return res.json(error('Weekly schedule not found'))
+        if (dates.length === 0) {
+            return res.status(400).json(
+                error('No working days found in the selected date range')
+            );
         }
 
-        // Check whether any session has a teaching log
-        const [logs] = await connection.execute(
-            `SELECT tl.log_id
-            FROM teaching_log tl
-            JOIN schedules s ON tl.schedule_id = s.schedule_id
-            WHERE s.weekly_schedule_id = ?`,
-            [id]
-        )
+        await connection.beginTransaction();
 
-        if (logs.length > 0) {
-            await connection.rollback()
-            return res.json(error(
-                'Cannot update weekly schedule because teaching logs exist'
-            ))
+        const [weeklyResult] = await connection.execute(
+            `INSERT INTO weekly_schedules (
+                course_id,
+                module_id,
+                start_date,
+                end_date,
+                working_days,
+                created_by
+            )
+            VALUES (?, ?, ?, ?, ?, ?)`,
+            [
+                courseId,
+                moduleId,
+                startDate,
+                endDate,
+                JSON.stringify(normalizedDays),
+                createdBy
+            ]
+        );
+
+        const weeklyScheduleId = weeklyResult.insertId;
+
+        const counts = await generateSessions(
+            connection,
+            weeklyScheduleId,
+            courseId,
+            moduleId,
+            createdBy,
+            dates,
+            sessions
+        );
+
+        await connection.commit();
+
+        res.status(201).json(success({
+            message: 'Weekly schedule created successfully',
+            weeklyScheduleId,
+            generatedSessionCount: counts.sessionCount,
+            assignmentCount: counts.assignmentCount
+        }));
+
+    } catch (err) {
+        await connection.rollback();
+        res.status(500).json(error(err.message));
+
+    } finally {
+        connection.release();
+    }
+});
+
+
+// --------------------------------------------------
+// 2. GET /schedule/weekly/all
+// Get all weekly schedules
+// --------------------------------------------------
+
+router.get('/all', adminOnly, async (req, res) => {
+    try {
+        const sql = `
+            SELECT
+                ws.*,
+                c.course_name,
+                m.module_name,
+                u.name AS created_by_name,
+
+                (
+                    SELECT COUNT(*)
+                    FROM schedules s
+                    WHERE s.weekly_schedule_id = ws.weekly_schedule_id
+                ) AS generated_session_count,
+
+                (
+                    SELECT COUNT(*)
+                    FROM schedule_assignments sa
+                    JOIN schedules s
+                        ON sa.schedule_id = s.schedule_id
+                    WHERE s.weekly_schedule_id = ws.weekly_schedule_id
+                ) AS assignment_count
+
+            FROM weekly_schedules ws
+
+            LEFT JOIN courses c
+                ON ws.course_id = c.course_id
+
+            LEFT JOIN modules m
+                ON ws.module_id = m.module_id
+
+            LEFT JOIN users u
+                ON ws.created_by = u.user_id
+
+            ORDER BY ws.weekly_schedule_id DESC
+        `;
+
+        const [rows] = await db.execute(sql);
+
+        res.json(success(rows));
+
+    } catch (err) {
+        res.status(500).json(error(err.message));
+    }
+});
+
+
+// --------------------------------------------------
+// 3. GET /schedule/weekly/:weeklyScheduleId
+// Get weekly schedule details with daily sessions
+// and assigned staff
+// --------------------------------------------------
+
+router.get('/:weeklyScheduleId', adminOnly, async (req, res) => {
+    try {
+        const { weeklyScheduleId } = req.params;
+
+        const [weeklyRows] = await db.execute(
+            `SELECT *
+             FROM weekly_schedules
+             WHERE weekly_schedule_id = ?`,
+            [weeklyScheduleId]
+        );
+
+        if (weeklyRows.length === 0) {
+            return res.status(404).json(
+                error('Weekly schedule not found')
+            );
+        }
+
+        const [sessions] = await db.execute(
+            `SELECT
+                s.schedule_id,
+                s.course_id,
+                s.module_id,
+                s.schedule_date,
+                s.start_time,
+                s.end_time,
+                s.session_type,
+                s.topic,
+                s.status,
+                s.staff_id,
+                u.name AS primary_staff_name
+             FROM schedules s
+             LEFT JOIN users u
+                ON s.staff_id = u.user_id
+             WHERE s.weekly_schedule_id = ?
+             ORDER BY s.schedule_date, s.start_time`,
+            [weeklyScheduleId]
+        );
+
+        for (const session of sessions) {
+            const [staff] = await db.execute(
+                `SELECT
+                    sa.staff_id,
+                    u.name,
+                    u.email
+                 FROM schedule_assignments sa
+                 JOIN users u
+                    ON sa.staff_id = u.user_id
+                 WHERE sa.schedule_id = ?`,
+                [session.schedule_id]
+            );
+
+            session.assignedStaff = staff;
+        }
+
+        res.json(success({
+            weeklySchedule: weeklyRows[0],
+            sessions
+        }));
+
+    } catch (err) {
+        res.status(500).json(error(err.message));
+    }
+});
+
+
+// --------------------------------------------------
+// 4. PUT /schedule/weekly/:weeklyScheduleId
+// Update weekly schedule and regenerate sessions
+// --------------------------------------------------
+
+router.put('/:weeklyScheduleId', adminOnly, async (req, res) => {
+    const connection = await db.getConnection();
+
+    try {
+        const { weeklyScheduleId } = req.params;
+
+        const validationError = validateWeeklySchedule(req.body);
+
+        if (validationError) {
+            return res.status(400).json(error(validationError));
         }
 
         const {
-            courseId, moduleId, startDate, endDate,
-            workingDays, sessions
-        } = req.body
+            courseId,
+            moduleId,
+            startDate,
+            endDate,
+            workingDays,
+            sessions
+        } = req.body;
 
-        if (!courseId || !moduleId || !startDate || !endDate ||
-            !Array.isArray(workingDays) || !workingDays.length ||
-            !Array.isArray(sessions) || !sessions.length) {
-            await connection.rollback()
-            return res.json(error('Please provide all required fields'))
+        const normalizedDays = workingDays.map(day =>
+            String(day).toLowerCase()
+        );
+
+        const dates = generateDates(
+            startDate,
+            endDate,
+            normalizedDays
+        );
+
+        if (dates.length === 0) {
+            return res.status(400).json(
+                error('No working days found in the selected date range')
+            );
         }
 
-        const start = new Date(startDate + 'T00:00:00Z')
-        const end = new Date(endDate + 'T00:00:00Z')
-        const days = (end - start) / (1000 * 60 * 60 * 24)
+        await connection.beginTransaction();
 
-        const validDays = [
-            'monday', 'tuesday', 'wednesday',
-            'thursday', 'friday', 'saturday', 'sunday'
-        ]
+        const [weeklyRows] = await connection.execute(
+            `SELECT weekly_schedule_id
+             FROM weekly_schedules
+             WHERE weekly_schedule_id = ?
+             FOR UPDATE`,
+            [weeklyScheduleId]
+        );
 
-        if (isNaN(start.getTime()) || isNaN(end.getTime()) ||
-            days < 0 || days > 6 ||
-            workingDays.some(day => !validDays.includes(day.toLowerCase())) ||
-            sessions.some(s => !Array.isArray(s.staffIds) ||
-                !s.staffIds.length || !s.startTime || !s.endTime ||
-                !s.sessionType || !s.topic)) {
+        if (weeklyRows.length === 0) {
+            await connection.rollback();
 
-            await connection.rollback()
-            return res.json(error('Invalid weekly schedule details'))
+            return res.status(404).json(
+                error('Weekly schedule not found')
+            );
         }
 
-        // Delete old assignments
-        await connection.execute(
-            `DELETE sa FROM schedule_assignments sa
-            JOIN schedules s ON sa.schedule_id = s.schedule_id
-            WHERE s.weekly_schedule_id = ?`,
-            [id]
-        )
-
-        // Delete old daily sessions
-        await connection.execute(
-            'DELETE FROM schedules WHERE weekly_schedule_id = ?',
-            [id]
-        )
-
-        // Update weekly plan
-        await connection.execute(
-            `UPDATE weekly_schedules SET
-            course_id = ?, module_id = ?, start_date = ?,
-            end_date = ?, working_days = ?
-            WHERE weekly_schedule_id = ?`,
-            [
-                courseId, moduleId, startDate, endDate,
-                JSON.stringify(workingDays), id
-            ]
-        )
-
-        const data = {
-            ...req.body,
-            createdBy: weekly[0].created_by
-        }
-
-        const counts = await generateSessions(connection, id, data)
-
-        await connection.commit()
-
-        res.json(success({
-            message: 'Weekly schedule updated and sessions regenerated',
-            generatedSessions: counts.sessionCount,
-            staffAssignments: counts.assignmentCount
-        }))
-
-    } catch (err) {
-        await connection.rollback()
-        console.log('Error:', err)
-        res.json(error(err.message))
-    } finally {
-        connection.release()
-    }
-})
-
-
-// 5. DELETE WEEKLY SCHEDULE
-
-router.delete('/:weeklyScheduleId', async (req, res) => {
-
-    const connection = await db.getConnection()
-
-    try {
-
-        const id = req.params.weeklyScheduleId
-
-        await connection.beginTransaction()
-
-        const [rows] = await connection.execute(
-            'SELECT * FROM weekly_schedules WHERE weekly_schedule_id = ?',
-            [id]
-        )
-
-        if (!rows[0]) {
-            await connection.rollback()
-            return res.json(error('Weekly schedule not found'))
-        }
-
-        // Check teaching logs
+        // Prevent update if any generated session has a teaching log
         const [logs] = await connection.execute(
             `SELECT tl.log_id
-            FROM teaching_log tl
-            JOIN schedules s ON tl.schedule_id = s.schedule_id
-            WHERE s.weekly_schedule_id = ?`,
-            [id]
-        )
+             FROM teaching_log tl
+             JOIN schedules s
+                ON tl.schedule_id = s.schedule_id
+             WHERE s.weekly_schedule_id = ?
+             LIMIT 1`,
+            [weeklyScheduleId]
+        );
 
         if (logs.length > 0) {
-            await connection.rollback()
-            return res.json(error(
-                'Cannot delete weekly schedule because teaching logs exist'
-            ))
+            await connection.rollback();
+
+            return res.status(409).json(
+                error('Weekly schedule cannot be updated because a teaching log already exists')
+            );
         }
 
         await connection.execute(
-            `DELETE sa FROM schedule_assignments sa
-            JOIN schedules s ON sa.schedule_id = s.schedule_id
-            WHERE s.weekly_schedule_id = ?`,
-            [id]
-        )
+            `UPDATE weekly_schedules SET
+                course_id = ?,
+                module_id = ?,
+                start_date = ?,
+                end_date = ?,
+                working_days = ?
+             WHERE weekly_schedule_id = ?`,
+            [
+                courseId,
+                moduleId,
+                startDate,
+                endDate,
+                JSON.stringify(normalizedDays),
+                weeklyScheduleId
+            ]
+        );
 
+        // Delete old assignments first
         await connection.execute(
-            'DELETE FROM schedules WHERE weekly_schedule_id = ?',
-            [id]
-        )
+            `DELETE sa
+             FROM schedule_assignments sa
+             JOIN schedules s
+                ON sa.schedule_id = s.schedule_id
+             WHERE s.weekly_schedule_id = ?`,
+            [weeklyScheduleId]
+        );
 
+        // Delete old generated sessions
         await connection.execute(
-            'DELETE FROM weekly_schedules WHERE weekly_schedule_id = ?',
-            [id]
-        )
+            `DELETE FROM schedules
+             WHERE weekly_schedule_id = ?`,
+            [weeklyScheduleId]
+        );
 
-        await connection.commit()
+        const counts = await generateSessions(
+            connection,
+            Number(weeklyScheduleId),
+            courseId,
+            moduleId,
+            getUserId(req),
+            dates,
+            sessions
+        );
 
-        res.json(success('Weekly schedule deleted successfully'))
+        await connection.commit();
+
+        res.json(success({
+            message: 'Weekly schedule updated and daily sessions regenerated successfully',
+            weeklyScheduleId: Number(weeklyScheduleId),
+            generatedSessionCount: counts.sessionCount,
+            assignmentCount: counts.assignmentCount
+        }));
 
     } catch (err) {
-        await connection.rollback()
-        console.log('Error:', err)
-        res.json(error(err.message))
-    } finally {
-        connection.release()
-    }
-})
+        await connection.rollback();
+        res.status(500).json(error(err.message));
 
-module.exports = router
+    } finally {
+        connection.release();
+    }
+});
+
+
+// --------------------------------------------------
+// 5. DELETE /schedule/weekly/:weeklyScheduleId
+// Delete weekly schedule and generated sessions
+// --------------------------------------------------
+
+router.delete('/:weeklyScheduleId', adminOnly, async (req, res) => {
+    const connection = await db.getConnection();
+
+    try {
+        const { weeklyScheduleId } = req.params;
+
+        await connection.beginTransaction();
+
+        const [weeklyRows] = await connection.execute(
+            `SELECT weekly_schedule_id
+             FROM weekly_schedules
+             WHERE weekly_schedule_id = ?
+             FOR UPDATE`,
+            [weeklyScheduleId]
+        );
+
+        if (weeklyRows.length === 0) {
+            await connection.rollback();
+
+            return res.status(404).json(
+                error('Weekly schedule not found')
+            );
+        }
+
+        // Check whether any generated session has a teaching log
+        const [logs] = await connection.execute(
+            `SELECT tl.log_id
+             FROM teaching_log tl
+             JOIN schedules s
+                ON tl.schedule_id = s.schedule_id
+             WHERE s.weekly_schedule_id = ?
+             LIMIT 1`,
+            [weeklyScheduleId]
+        );
+
+        if (logs.length > 0) {
+            await connection.rollback();
+
+            return res.status(409).json(
+                error('Weekly schedule cannot be deleted because a teaching log already exists')
+            );
+        }
+
+        // Delete assignments
+        await connection.execute(
+            `DELETE sa
+             FROM schedule_assignments sa
+             JOIN schedules s
+                ON sa.schedule_id = s.schedule_id
+             WHERE s.weekly_schedule_id = ?`,
+            [weeklyScheduleId]
+        );
+
+        // Delete generated daily sessions
+        await connection.execute(
+            `DELETE FROM schedules
+             WHERE weekly_schedule_id = ?`,
+            [weeklyScheduleId]
+        );
+
+        // Delete weekly schedule
+        await connection.execute(
+            `DELETE FROM weekly_schedules
+             WHERE weekly_schedule_id = ?`,
+            [weeklyScheduleId]
+        );
+
+        await connection.commit();
+
+        res.json(success({
+            message: 'Weekly schedule and its generated daily sessions deleted successfully'
+        }));
+
+    } catch (err) {
+        await connection.rollback();
+        res.status(500).json(error(err.message));
+
+    } finally {
+        connection.release();
+    }
+});
+
+
+module.exports = router;

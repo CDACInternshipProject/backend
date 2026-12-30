@@ -1,35 +1,22 @@
-const db = require('../util/db')
-const bcrypt = require('bcrypt')
+require('dotenv').config();
+const bcrypt = require('bcrypt');
+const db = require('../util/db');
 
-async function encryptPasswords() {
-    try {
-        const sql = "SELECT user_id, password FROM users"
-        const [rows] = await db.execute(sql)
-
-        for (const user of rows) {
-
-            // Skip passwords that are already bcrypt hashed
-            if (user.password.startsWith('$2')) {
-                continue
-            }
-
-            const encPassword = await bcrypt.hash(user.password, 10)
-
-            const updateSql = "UPDATE users SET password=? WHERE user_id=?"
-
-            await db.execute(updateSql, [
-                encPassword,
-                user.user_id
-            ])
-        }
-
-        console.log("Existing passwords encrypted successfully")
-
-    } catch (err) {
-        console.log("Error:", err.message)
-    } finally {
-        await db.end()
+async function main() {
+    const [users] = await db.execute('SELECT user_id, password FROM users');
+    for (const user of users) {
+        // bcrypt hashes start with $2a$, $2b$ or $2y$. Do not hash them twice.
+        if (/^\$2[aby]\$/.test(user.password || '')) continue;
+        const hash = await bcrypt.hash(String(user.password), 12);
+        await db.execute('UPDATE users SET password=? WHERE user_id=?', [hash, user.user_id]);
+        console.log(`Password hash updated for user_id ${user.user_id}`);
     }
+    console.log('Password migration completed.');
 }
 
-encryptPasswords()
+main().catch(err => {
+    console.error(err);
+    process.exitCode = 1;
+}).finally(async () => {
+    await db.end();
+});
