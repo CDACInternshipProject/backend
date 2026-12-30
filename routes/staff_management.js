@@ -10,47 +10,76 @@ const staffSelect = `SELECT user_id, name, email, phone, designation, role, stat
                      FROM users WHERE LOWER(role) = 'staff'`;
 
 // POST /staff
-router.post('/', ...adminOnly, async (req, res, next) => {
+router.post('/add', ...adminOnly, async (req, res, next) => {
     try {
         const { name, email, password, phone, designation } = req.body || {};
+
         if (![name, email, password, phone, designation].every(Boolean)) {
             return res.status(400).json(error('All fields are required'));
         }
-        if (password.length < 8) return res.status(400).json(error('Password must contain at least 8 characters'));
 
-        const [existing] = await db.execute('SELECT user_id FROM users WHERE email = ?', [email.trim().toLowerCase()]);
-        if (existing.length) return res.status(409).json(error('Email already registered'));
+        if (password.length < 8) {
+            return res.status(400).json(error('Password must contain at least 8 characters'));
+        }
+
+        const [existing] = await db.execute(
+            'SELECT user_id FROM users WHERE email = ?',
+            [email.trim().toLowerCase()]
+        );
+
+        if (existing.length) {
+            return res.status(409).json(error('Email already registered'));
+        }
 
         const hash = await bcrypt.hash(password, 12);
+
         const [result] = await db.execute(
-            `INSERT INTO users (name, email, password, phone, designation, role, status)
-             VALUES (?, ?, ?, ?, ?, 'Staff', 'Active')`,
+            `INSERT INTO users
+            (name, email, password, phone, designation, role, status)
+            VALUES (?, ?, ?, ?, ?, 'Staff', 'Active')`,
             [name.trim(), email.trim().toLowerCase(), hash, phone, designation]
         );
-        const [rows] = await db.execute(`${staffSelect} AND user_id = ?`, [result.insertId]);
-        res.status(201).json(success(rows[0], 'Staff created successfully'));
-    } catch (err) { next(err); }
+
+        res.status(201).json(
+            success({ user_id: result.insertId }, 'Staff created successfully')
+        );
+
+    } catch (err) {
+        next(err);
+    }
 });
 
 // GET /staff
-router.get('/', ...adminOnly, async (req, res, next) => {
+router.get('/all', ...adminOnly, async (req, res, next) => {
     try {
         const [rows] = await db.execute(staffSelect);
         res.json(success(rows));
-    } catch (err) { next(err); }
-});
+    } catch (err) {
+        next(err);
+    }
+});;
 
 // GET /staff/:staffId
 router.get('/:staffId', ...adminOnly, async (req, res, next) => {
     try {
-        const [rows] = await db.execute(`${staffSelect} AND user_id = ?`, [req.params.staffId]);
-        if (!rows.length) return res.status(404).json(error('Staff not found'));
+        const [rows] = await db.execute(
+            `${staffSelect} AND user_id = ?`,
+            [req.params.staffId]
+        );
+
+        if (!rows.length) {
+            return res.status(404).json(error('Staff not found'));
+        }
+
         res.json(success(rows[0]));
-    } catch (err) { next(err); }
+
+    } catch (err) {
+        next(err);
+    }
 });
 
 // PUT /staff/:staffId
-router.put('/:staffId', ...adminOnly, async (req, res, next) => {
+router.put('/update/:staffId', ...adminOnly, async (req, res, next) => {
     try {
         const { name, email, phone, designation } = req.body || {};
         if (![name, email, phone, designation].every(Boolean)) {
@@ -73,19 +102,44 @@ router.put('/:staffId', ...adminOnly, async (req, res, next) => {
 });
 
 // PATCH /staff/:staffId/status  { "status": "Active" | "Inactive" }
-router.patch('/:staffId/status', ...adminOnly, async (req, res, next) => {
+router.delete('/deactivate/:staffId', ...adminOnly, async (req, res, next) => {
     try {
-        const status = String(req.body.status || '');
-        if (!['Active', 'Inactive'].includes(status)) {
-            return res.status(400).json(error('Status must be Active or Inactive'));
-        }
         const [result] = await db.execute(
-            "UPDATE users SET status = ? WHERE user_id = ? AND LOWER(role) = 'staff'",
-            [status, req.params.staffId]
+            `UPDATE users
+             SET status = 'Inactive'
+             WHERE user_id = ? AND LOWER(role) = 'staff'`,
+            [req.params.staffId]
         );
-        if (!result.affectedRows) return res.status(404).json(error('Staff not found'));
-        res.json(success(null, `Staff ${status.toLowerCase()} successfully`));
-    } catch (err) { next(err); }
+
+        if (!result.affectedRows) {
+            return res.status(404).json(error('Staff not found'));
+        }
+
+        res.json(success(null, 'Staff deactivated successfully'));
+
+    } catch (err) {
+        next(err);
+    }
+});
+
+router.put('/activate/:staffId', ...adminOnly, async (req, res, next) => {
+    try {
+        const [result] = await db.execute(
+            `UPDATE users
+             SET status = 'Active'
+             WHERE user_id = ? AND LOWER(role) = 'staff'`,
+            [req.params.staffId]
+        );
+
+        if (!result.affectedRows) {
+            return res.status(404).json(error('Staff not found'));
+        }
+
+        res.json(success(null, 'Staff reactivated successfully'));
+
+    } catch (err) {
+        next(err);
+    }
 });
 
 module.exports = router;
