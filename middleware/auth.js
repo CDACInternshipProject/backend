@@ -1,31 +1,51 @@
-const jwt = require('jsonwebtoken')
-require('dotenv').config()
 
-const { error } = require('../util/API-response')
+const jwt = require('jsonwebtoken');
+require('dotenv').config();
 
+const { error } = require('../util/API-response');
+
+// Verify JWT token
 const authenticate = (req, res, next) => {
-    const token = req.headers.authorization?.split(' ')[1]
+
+    const token = req.headers.authorization?.split(' ')[1];
 
     if (!token) {
-        return res.json(error("Token is required"))
+        return res.status(401).json(
+            error('Token is required')
+        );
     }
 
     try {
-        req.user = jwt.verify(token, process.env.JWT_SECRET)
-        next()
+        req.user = jwt.verify(token, process.env.JWT_SECRET);
+        next();
+
     } catch (err) {
-        return res.json(error("Invalid or expired token"))
+        return res.status(401).json(
+            error('Invalid or expired token')
+        );
     }
-}
+};
+
+
+// Check user role
 
 const authorize = (...roles) => {
     return (req, res, next) => {
-        if (!roles.includes(req.user.role)) {
-            return res.json(error("Access denied"))
+
+        const userRole = req.user.role?.toLowerCase();
+
+        const allowedRoles = roles.map(role =>
+            role.toLowerCase()
+        );
+
+        if (!allowedRoles.includes(userRole)) {
+            return res.status(403).json(
+                error('Access denied')
+            );
         }
 
-        next()
-    }
-}
+        next();
+    };
+};
 
-module.exports = { authenticate, authorize }
+module.exports = { authenticate, authorize };
