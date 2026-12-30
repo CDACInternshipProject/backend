@@ -9,6 +9,7 @@ const bcrypt = require('bcrypt');
 const { authenticate } = require('../middleware/auth');
 const { success, error } = require('../util/API-response');
 
+
 // 1. SIGNUP
 
 router.post('/signup', async (req, res) => {
@@ -18,10 +19,8 @@ router.post('/signup', async (req, res) => {
             email,
             password,
             phone,
-            designation,
-            role,
-            status
-        } = req.body;
+            designation
+        } = req.body || {};
 
         if (!name || !email || !password) {
             return res.status(400).json(
@@ -54,8 +53,8 @@ router.post('/signup', async (req, res) => {
             encPassword,
             phone || null,
             designation || null,
-            role || 'Staff',
-            status || 'Active'
+            'Staff',
+            'Active'
         ]);
 
         res.status(201).json(success({
@@ -64,15 +63,17 @@ router.post('/signup', async (req, res) => {
         }));
 
     } catch (err) {
-        res.status(500).json(error(err.message));
+        console.error(err);
+        res.status(500).json(error('Signup failed'));
     }
 });
+
 
 // 2. SIGNIN / LOGIN
 
 router.post('/signin', async (req, res) => {
     try {
-        const { email, password } = req.body;
+        const { email, password } = req.body || {};
 
         if (!email || !password) {
             return res.status(400).json(
@@ -81,6 +82,7 @@ router.post('/signin', async (req, res) => {
         }
 
         const sql = 'SELECT * FROM users WHERE email = ?';
+
         const [rows] = await db.execute(sql, [email]);
 
         if (rows.length === 0) {
@@ -98,11 +100,35 @@ router.post('/signin', async (req, res) => {
             );
         }
 
-        // Compare password
-        const isMatched = await bcrypt.compare(
-            password,
-            user.password
-        );
+        // Check whether password is bcrypt hashed
+        const isHashed = /^\$2[aby]\$\d{2}\$/.test(user.password);
+
+        let isMatched = false;
+
+        if (isHashed) {
+
+            // Compare bcrypt password
+            isMatched = await bcrypt.compare(
+                password,
+                user.password
+            );
+
+        } else {
+
+            // Support existing plain-text passwords temporarily
+            isMatched = password === user.password;
+
+            // Convert old password to bcrypt hash after successful login
+            if (isMatched) {
+
+                const hashedPassword = await bcrypt.hash(password, 10);
+
+                await db.execute(
+                    'UPDATE users SET password = ? WHERE user_id = ?',
+                    [hashedPassword, user.user_id]
+                );
+            }
+        }
 
         if (!isMatched) {
             return res.status(401).json(
@@ -117,7 +143,9 @@ router.post('/signin', async (req, res) => {
                 role: user.role
             },
             process.env.JWT_SECRET,
-            { expiresIn: '1h' }
+            {
+                expiresIn: '1h'
+            }
         );
 
         res.json(success({
@@ -130,16 +158,17 @@ router.post('/signin', async (req, res) => {
         }));
 
     } catch (err) {
-        res.status(500).json(error(err.message));
+        console.error(err);
+        res.status(500).json(error('Login failed'));
     }
 });
 
 
-
 // 3. CHANGE PASSWORD
+
 router.patch('/changepassword', authenticate, async (req, res) => {
     try {
-        const { oldPassword, newPassword } = req.body;
+        const { oldPassword, newPassword } = req.body || {};
 
         if (!oldPassword || !newPassword) {
             return res.status(400).json(
@@ -147,18 +176,36 @@ router.patch('/changepassword', authenticate, async (req, res) => {
             );
         }
 
-        const sql = 'SELECT password FROM users WHERE user_id = ?';
+        const sql = `
+            SELECT password FROM users
+            WHERE user_id = ?
+        `;
 
-        const [rows] = await db.execute(sql, [req.user.id]);
+        const [rows] = await db.execute(
+            sql,
+            [req.user.id]
+        );
 
         if (rows.length === 0) {
-            return res.status(404).json(error('User not found'));
+            return res.status(404).json(
+                error('User not found')
+            );
         }
 
-        const isMatched = await bcrypt.compare(
-            oldPassword,
-            rows[0].password
-        );
+        const storedPassword = rows[0].password;
+
+        const isHashed = /^\$2[aby]\$\d{2}\$/.test(storedPassword);
+
+        let isMatched;
+
+        if (isHashed) {
+            isMatched = await bcrypt.compare(
+                oldPassword,
+                storedPassword
+            );
+        } else {
+            isMatched = oldPassword === storedPassword;
+        }
 
         if (!isMatched) {
             return res.status(401).json(
@@ -166,7 +213,10 @@ router.patch('/changepassword', authenticate, async (req, res) => {
             );
         }
 
-        const encPassword = await bcrypt.hash(newPassword, 10);
+        const encPassword = await bcrypt.hash(
+            newPassword,
+            10
+        );
 
         const updateSql = `
             UPDATE users
@@ -179,15 +229,19 @@ router.patch('/changepassword', authenticate, async (req, res) => {
             req.user.id
         ]);
 
-        res.json(success('Password changed successfully'));
+        res.json(success(
+            'Password changed successfully'
+        ));
 
     } catch (err) {
-        res.status(500).json(error(err.message));
+        console.error(err);
+        res.status(500).json(error('Password change failed'));
     }
 });
 
 
 // 4. GET USER PROFILE
+
 router.get('/profile', authenticate, async (req, res) => {
     try {
         const sql = `
@@ -197,17 +251,24 @@ router.get('/profile', authenticate, async (req, res) => {
             WHERE user_id = ?
         `;
 
-        const [rows] = await db.execute(sql, [req.user.id]);
+        const [rows] = await db.execute(
+            sql,
+            [req.user.id]
+        );
 
         if (rows.length === 0) {
-            return res.status(404).json(error('User not found'));
+            return res.status(404).json(
+                error('User not found')
+            );
         }
 
         res.json(success(rows[0]));
 
     } catch (err) {
-        res.status(500).json(error(err.message));
+        console.error(err);
+        res.status(500).json(error('Unable to fetch profile'));
     }
 });
+
 
 module.exports = router;
