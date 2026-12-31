@@ -40,6 +40,35 @@ router.get('/', authenticate, async (req, res, next) => {
     } catch (err) { next(err); }
 });
 
+router.get('/my', authenticate, authorize('staff'), async (req, res, next) => {
+    try {
+        const staffId = req.user.id;
+
+        const sql = `
+            SELECT 
+                s.*,
+                c.course_name,
+                m.module_name
+            FROM schedules s
+            JOIN schedule_assignments a
+                ON s.schedule_id = a.schedule_id
+            JOIN courses c
+                ON s.course_id = c.course_id
+            JOIN modules m
+                ON s.module_id = m.module_id
+            WHERE a.staff_id = ?
+            ORDER BY s.schedule_date, s.start_time
+        `;
+
+        const [rows] = await db.execute(sql, [staffId]);
+
+        res.json(success(rows));
+
+    } catch (err) {
+        next(err);
+    }
+});
+
 router.get('/:scheduleId', authenticate, async (req, res, next) => {
     try {
         const [rows] = await db.execute('SELECT * FROM schedules WHERE schedule_id=?', [req.params.scheduleId]);
@@ -166,5 +195,8 @@ router.delete('/:scheduleId', ...adminOnly, async (req, res, next) => {
     } catch (err) { await connection.rollback(); next(err); }
     finally { connection.release(); }
 });
+
+// GET /daily-schedules/my
+// List schedules assigned to logged-in staff
 
 module.exports = router;
